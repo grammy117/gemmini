@@ -10,4 +10,4 @@
 	branch = dev
 [submodule "mxgen"]
 	path = mxgen
-	url = https://github.com/ucb-bar/MxGen.git
+	url = https://github.com/grammy117/MxGen.git
