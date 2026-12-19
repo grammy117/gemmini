@@ -37,6 +37,7 @@ class ExControllerMxScalingIO(
   // requant output lut_en: E4M3-quad (4-bit LUT) vs E4M3-single (8-bit), both format0/altfmt0
   val lut_en_out = Output(Bool())
   val enable_MXQuant = Output(Bool())
+  val cfg_ex_applied = Output(Bool())   // pulse: a full config_ex (not strides only) took effect this cycle
   // requantizer also writes output act scales into the act-scale window (transposed) for the next matmul
   val scale_resident = Output(Bool())
   // Scale-loader "landed" flags, index sel*2 + half (sel 0 = act, 1 = wgt; half = dest bit 12).
@@ -574,6 +575,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
     io.mx.get.scaleMemCntl.loop_bound_k := mx_state.get.loop_bound_k
     io.mx.get.scaleMemCntl.slots := lut_slots
     io.mx.get.scale_cfg.valid := false.B
+    io.mx.get.cfg_ex_applied := false.B
     io.mx.get.scale_cfg.bits  := Cat(rs2s(0)(17), rs1s(0)(61), rs1s(0)(60))
     io.mx.get.lut_cfg.valid := false.B
     io.mx.get.lut_cfg.bits  := Cat(rs2s(0)(21), rs2s(0)(20), rs1s(0)(61), rs1s(0)(60))
@@ -793,6 +795,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
             val set_only_strides = config_ex_rs1.set_only_strides
 
             when (!set_only_strides) {
+              if (use_mx_scaling) { io.mx.get.cfg_ex_applied := true.B }
               if (has_nonlinear_activations) {
                 activation := config_ex_rs1.activation
               }

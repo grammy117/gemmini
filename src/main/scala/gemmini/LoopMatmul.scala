@@ -1367,6 +1367,8 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val activation_mx_format = Input(UInt(2.W))
     val output_mx_format = Input(UInt(2.W))
     val out_byte_codes = Input(Bool())   // requant output is 8-bit codes (E4M3-single / direct FP6), not 4-bit
+    // a config_ex that changes the output format is on its way to the ExecuteController: the formats above are stale
+    val fmt_switch_pending = Input(Bool())
     val mx_multi_elem = Input(Bool())   // throughput: 2 elements/lane (datatype-independent)
     val mx_multi_elem_act = Input(Bool())   // ACTIVATION (output-row) throughput
     val vec_space = Input(Bool())   // RS vector queue can take one more VPU_EXEC
@@ -2004,6 +2006,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   // after a parked config_ex, a loop's computes and D loads wait for its emission; A/B/scale/codebook loads run ahead
   when (pend_cfg && !pend_old(loop_requesting_ex_id)) { ex.io.req.valid := false.B }
   when (pend_cfg && !pend_old(ldD.io.loop_id)) { arb.io.in(4).valid := false.B; ldD.io.cmd.ready := false.B }
+  // the execute and store units take the live formats when they start: a loop behind a format switch waits until the
+  // switch is applied (its A / B / scale / codebook loads still run ahead)
+  when (io.fmt_switch_pending) { ex.io.req.valid := false.B }
+  when (io.fmt_switch_pending && !loops(ldD.io.loop_id).ex_started) { arb.io.in(4).valid := false.B; ldD.io.cmd.ready := false.B }
 
   when (ex.io.req.fire) {
     loop_requesting_ex.running := true.B

@@ -65,6 +65,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     // MX single-element mode: a tile's preload C address is its 16-row acc group + a column-group offset (j * 4)
     val mx_packed_acc = Input(Bool())
     val vec_free = Output(UInt(5.W))   // free vector-queue entries
+    val st_vec_busy = Output(Bool())   // a store-queue or vector-queue entry is allocated and not yet complete
     val ld_free = Output(UInt(log2Up(reservation_station_entries_ld + 1).W))   // free load-queue entries
     // has_loop_retire_counter: entry valid bits and this cycle's allocation (one-hot), order ld ++ ex ++ st ++ vec
     val entry_valid = Option.when(has_loop_retire_counter)(Output(UInt(n_all_entries.W)))
@@ -176,6 +177,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val solitary_preload = RegInit(false.B) // This checks whether or not the reservation station received a "preload" instruction, but hasn't yet received the following "compute" instruction
   io.busy := !empty && !(utilization === 1.U && solitary_preload)
   io.vec_free := PopCount(entries_vec.map(!_.valid))
+  io.st_vec_busy := entries_st.map(_.valid).reduce(_ || _) || entries_vec.map(_.valid).reduce(_ || _)
   io.ld_free := PopCount(entries_ld.map(!_.valid))
   
   // Tell the conv and matmul FSMs if any of their issued instructions completed
@@ -416,6 +418,9 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
 
     val not_config = !new_entry.is_config
+    // a config_ex that sets formats (not strides only): the store path reads its output format live
+    def fmt_cfg(e: Entry): Bool = (use_mx_scaling && mx_ordered_store_configs).B && e.is_config &&
+      e.cmd.cmd.inst.funct === CONFIG_CMD && e.cmd.cmd.rs1(1, 0) === CONFIG_EX && !e.cmd.cmd.rs1(7)
     when (is_load) {
       // war/waw (after ex) | war/waw (after st)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.issued }) // same q
@@ -465,6 +470,11 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
           e.bits.opa.valid && e.bits.opa_is_dst && new_entry.opa.bits.overlaps(e.bits.opa.bits)
         )
       })
+      // MX: a store also waits for every full config_ex still in the execute queue (the store path reads its
+      // output format when the data passes, not when the store was issued)
+      when (not_config) {
+        (new_entry.deps_ex zip entries_ex).foreach { case (d, e) => when (e.valid && fmt_cfg(e.bits)) { d := true.B } }
+      }
 
       // new_entry.deps_st := VecInit(entries_st.map { e => e.valid && !e.bits.issued }) // same q
       new_entry.deps_st := VecInit(entries_st.map { e => e.valid }) // same q
@@ -492,7 +502,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       // after older ld/ex/st with row conflicts; SPAD_REQUANT also after every older store (shared requantizer)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.is_config && conflicts(new_entry, e.bits) })
       new_entry.deps_ex := VecInit(entries_ex.map { e => e.valid && (conflicts(new_entry, e.bits) ||
-        (sr_resident && e.bits.reads_act0)) })
+        (sr_resident && e.bits.reads_act0) || fmt_cfg(e.bits)) })
       new_entry.deps_st := VecInit(entries_st.map { e => e.valid && ((is_sreq && !bf16_store(e.bits.cmd.cmd)) ||
         conflicts(new_entry, e.bits)) })
       // vector entries: SPAD_REQUANT in order, VPUs side by side; across units ordered by row conflicts and shared
