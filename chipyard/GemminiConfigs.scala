@@ -78,10 +78,6 @@ class MxBw2Boom(c: mx.MxCfg) extends Config(new gemmini.WithMxFPGemmini(c) ++ ne
 
 // Default: 16x16, FP4 + E3M2 + E4M3, QuantLut, VPU; then one change each
 class MxGemminiRocketConfig extends MxRocket(mx.mxDefault)
-// Store epochs (mx_store_epochs): a store reads the context of its own epoch and no config is held; and the same
-// with the hold of mx_ordered_store_configs left on
-class MxEpochGemminiRocketConfig extends MxRocket(mx.mxDefault.copy(mx_store_epochs = true, mx_ordered_store_configs = false))
-class MxEpochHoldGemminiRocketConfig extends MxRocket(mx.mxDefault.copy(mx_store_epochs = true))
 class MxNoLutGemminiRocketConfig extends MxRocket(mx.mxNoLut)
 class MxNoVpuGemminiRocketConfig extends MxRocket(mx.mxNoVpu)
 class MxNoFp6GemminiRocketConfig extends MxRocket(mx.mxNoFp6)

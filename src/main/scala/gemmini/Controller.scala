@@ -1148,62 +1148,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     m.ep := 0.U   // assigned at LoopMatmul's input
   }
 
-  // MX: program order between stores and the execute-side configs they read.
-  // The store path (StoreController, Scratchpad, AccumulatorScale, MxRequantizer) reads the output format and the
-  // requantizer's scale-output state from the ExecuteController when the data passes, and the reservation station gives
-  // an execute-queue config no dependency on older stores. A config that changes that state could therefore be applied
-  // to stores that were issued before it. Such a config is held here, at the head of the command queue, until every
-  // older store has left the datapath:
-  //   - a full config_ex (not strides only), unless it repeats the previous one or the output is BF16 before and
-  //     after (the datatype-only switch that overlap_mx_format_switch overlaps with the running loop);
-  //   - a CONFIG_SCALE_MEM while the output is requantized (it sets where the requantizer writes the block scales).
-  // Stores issued after a full config_ex wait for it in the reservation station (fmt_cfg there), and a loop issued
-  // after a held-class config_ex starts its execute and store units only once that config is applied.
-  val raw_cmd_head = raw_cmd_q.io.deq
-  val raw_cmd = Wire(Decoupled(chiselTypeOf(raw_cmd_head.bits)))
-  val older_stores_outstanding = Wire(Bool())   // driven below, next to io.busy
-  val hold_store_cfg = WireDefault(false.B)
-  val fmt_switch_pending = WireDefault(false.B)   // a held-class config_ex left the queue and is not applied yet
-  if (outer.config.use_mx_scaling && outer.config.mx_ordered_store_configs) {
-    val hc = raw_cmd_head.bits.cmd
-    val hx = hc.rs1.asTypeOf(new ConfigExRs1(acc_scale_t_bits))
-    val head_cfg_ex = hc.inst.funct === CONFIG_CMD && hc.rs1(1, 0) === CONFIG_EX && !hx.set_only_strides
-    val head_scale_cfg = hc.inst.funct === CONFIG_SCALE_MEM
-    // the last full config_ex in program order (none yet after reset)
-    val last_valid = RegInit(false.B)
-    val last_rs1 = Reg(UInt(hc.rs1.getWidth.W))
-    val last_rs2 = Reg(UInt(hc.rs2.getWidth.W))
-    val last_out_bf16 = last_valid && last_rs1.asTypeOf(new ConfigExRs1(acc_scale_t_bits)).output_mx_format === 3.U
-    val repeats_last = last_valid && hc.rs1 === last_rs1 && hc.rs2 === last_rs2
-    val stays_bf16 = last_out_bf16 && hx.output_mx_format === 3.U
-    when (raw_cmd_head.fire && head_cfg_ex) {
-      last_valid := true.B
-      last_rs1 := hc.rs1
-      last_rs2 := hc.rs2
-    }
-    val head_fmt_switch = head_cfg_ex && !repeats_last && !stays_bf16
-    hold_store_cfg := older_stores_outstanding && (head_fmt_switch || (head_scale_cfg && !last_out_bf16))
-    // Loops behind a format switch: LoopMatmul's execute and store units read the formats from the ExecuteController
-    // when a loop starts, so they wait until the switch is applied. Full config_ex commands are applied in the order
-    // they leave this queue (LoopConv's own config_ex is strides only), so counting both ends identifies the switch.
-    val cfgx_left = RegInit(0.U(8.W))      // full config_ex commands that left the queue
-    val cfgx_applied = RegInit(0.U(8.W))   // full config_ex commands the ExecuteController applied
-    val switch_seq = Reg(UInt(8.W))        // cfgx_left count of the newest format switch
-    val switch_pending = RegInit(false.B)
-    val applied = ex_controller.io.mx.get.cfg_ex_applied
-    when (applied) {
-      cfgx_applied := cfgx_applied + 1.U
-      when (cfgx_applied + 1.U === switch_seq) { switch_pending := false.B }
-    }
-    when (raw_cmd_head.fire && head_cfg_ex) {
-      cfgx_left := cfgx_left + 1.U
-      when (head_fmt_switch) { switch_pending := true.B; switch_seq := cfgx_left + 1.U }
-    }
-    fmt_switch_pending := switch_pending
-  }
-  raw_cmd.valid := raw_cmd_head.valid && !hold_store_cfg
-  raw_cmd.bits := raw_cmd_head.bits
-  raw_cmd_head.ready := raw_cmd.ready && !hold_store_cfg
+  val raw_cmd = raw_cmd_q.io.deq
 
   val max_lds = reservation_station_entries_ld
   val max_exs = reservation_station_entries_ex
@@ -1246,7 +1191,6 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     // 8-bit requant codes (E4M3-single / direct FP6) vs 4-bit (FP4, LUT index): what a paired acc row stores as
     loop_matmul.io.out_byte_codes := ex_controller.io.mx.get.output_MxFormat === 0.U &&
       !ex_controller.io.mx.get.lut_en_out && !ex_controller.io.mx.get.out_altfmt_out
-    loop_matmul.io.fmt_switch_pending := fmt_switch_pending
 
     ex_controller.io.mx.get.scale_landed := scale_loader_landed
     ex_controller.io.mx.get.scale_ready  := scale_loader_ready
@@ -1303,7 +1247,6 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     loop_matmul.io.mx_multi_elem_act := false.B
     loop_matmul.io.output_mx_format := 0.U
     loop_matmul.io.out_byte_codes := false.B
-    loop_matmul.io.fmt_switch_pending := false.B
 
     store_controller.io.loop_bound_j := 0.U
     store_controller.io.activation_mx_type := 0.U
@@ -1724,17 +1667,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   assert(!(vec_issue.fire && vec_is_sr && sr_run), "SPAD_REQUANT issued while one is still running")
 
   // Wire up global RoCC signals
-  io.busy := raw_cmd_head.valid || loop_conv_unroller_busy || loop_matmul_unroller_busy || reservation_station.io.busy || spad.module.io.busy || unrolled_cmd.valid || loop_cmd.valid || conv_cmd.valid || scale_loader_busy || lut_loader_busy ||
+  io.busy := raw_cmd.valid || loop_conv_unroller_busy || loop_matmul_unroller_busy || reservation_station.io.busy || spad.module.io.busy || unrolled_cmd.valid || loop_cmd.valid || conv_cmd.valid || scale_loader_busy || lut_loader_busy ||
     spad.module.io.vpu_busy || sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U
-  // Older work that may still store: loops being unrolled, commands between the command queue and the reservation
-  // station, store and vector entries, and store data still in the scratchpad, requantizer or scale-out path. Execute
-  // and load entries, and the scale / LUT loaders, do not count: a managed CONFIG_SCALE_MEM waits in the execute queue
-  // for loads that a later LOOP_WS issues, so waiting for those here would deadlock.
-  // (without LoopConv, conv_cmd is the held command itself)
-  older_stores_outstanding := loop_conv_unroller_busy || loop_matmul_unroller_busy ||
-    (if (has_loop_conv) conv_cmd.valid else false.B) || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_vec_busy || spad.module.io.busy || spad.module.io.vpu_busy ||
-    sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U ||
-    mx_requantizer.map(_.io.scale_flush_busy).getOrElse(false.B)
 
   io.interrupt := tlb.io.exp.map(_.interrupt).reduce(_ || _)
 
