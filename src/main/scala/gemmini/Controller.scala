@@ -1668,11 +1668,12 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     spad.module.io.vpu_busy || sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U
   // Older work that may still store: loops being unrolled, commands between the command queue and the reservation
   // station, store and vector entries, and store data still in the scratchpad, requantizer or scale-out path. Execute
-  // and load entries, and the scale / LUT loaders, do not count: a managed CONFIG_SCALE_MEM waits in the execute queue
-  // for loads that a later LOOP_WS issues, so waiting for those here would deadlock.
+  // and load entries, loads still in the scratchpad's DMA reader, and the scale / LUT loaders, do not count: loads read
+  // none of the store-visible state, and a managed CONFIG_SCALE_MEM waits in the execute queue for loads that a later
+  // LOOP_WS issues, so waiting for those here would deadlock.
   // (without LoopConv, conv_cmd is the held command itself)
   older_stores_outstanding := loop_conv_unroller_busy || loop_matmul_unroller_busy ||
-    (if (has_loop_conv) conv_cmd.valid else false.B) || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_vec_busy || spad.module.io.busy || spad.module.io.vpu_busy ||
+    (if (has_loop_conv) conv_cmd.valid else false.B) || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_vec_busy || spad.module.io.store_busy || spad.module.io.vpu_busy ||
     sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U ||
     mx_requantizer.map(_.io.scale_flush_busy).getOrElse(false.B)
 
