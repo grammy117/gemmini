@@ -65,7 +65,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     // MX single-element mode: a tile's preload C address is its 16-row acc group + a column-group offset (j * 4)
     val mx_packed_acc = Input(Bool())
     val vec_free = Output(UInt(5.W))   // free vector-queue entries
-    val st_vec_busy = Output(Bool())   // a store-queue or vector-queue entry is allocated and not yet complete
+    val st_sr_busy = Output(Bool())   // a store-queue or SPAD_REQUANT entry is allocated and not yet complete
     val ld_free = Output(UInt(log2Up(reservation_station_entries_ld + 1).W))   // free load-queue entries
     // has_loop_retire_counter: entry valid bits and this cycle's allocation (one-hot), order ld ++ ex ++ st ++ vec
     val entry_valid = Option.when(has_loop_retire_counter)(Output(UInt(n_all_entries.W)))
@@ -177,7 +177,8 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val solitary_preload = RegInit(false.B) // This checks whether or not the reservation station received a "preload" instruction, but hasn't yet received the following "compute" instruction
   io.busy := !empty && !(utilization === 1.U && solitary_preload)
   io.vec_free := PopCount(entries_vec.map(!_.valid))
-  io.st_vec_busy := entries_st.map(_.valid).reduce(_ || _) || entries_vec.map(_.valid).reduce(_ || _)
+  io.st_sr_busy := entries_st.map(_.valid).reduce(_ || _) ||
+    entries_vec.map(e => e.valid && e.bits.cmd.cmd.inst.funct === SPAD_REQUANT).reduce(_ || _)
   io.ld_free := PopCount(entries_ld.map(!_.valid))
   
   // Tell the conv and matmul FSMs if any of their issued instructions completed

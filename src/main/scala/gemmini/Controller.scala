@@ -1667,14 +1667,15 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   io.busy := raw_cmd_head.valid || loop_conv_unroller_busy || loop_matmul_unroller_busy || reservation_station.io.busy || spad.module.io.busy || unrolled_cmd.valid || loop_cmd.valid || conv_cmd.valid || scale_loader_busy || lut_loader_busy ||
     spad.module.io.vpu_busy || sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U
   // Older work that may still store: loops being unrolled, commands between the command queue and the reservation
-  // station, store and vector entries, and store data still in the scratchpad, requantizer or scale-out path. Execute
-  // and load entries, loads still in the scratchpad's DMA reader, and the scale / LUT loaders, do not count: loads read
-  // none of the store-visible state, and a managed CONFIG_SCALE_MEM waits in the execute queue for loads that a later
-  // LOOP_WS issues, so waiting for those here would deadlock.
+  // station, store and SPAD_REQUANT entries, and store data still in the scratchpad, requantizer or scale-out path.
+  // Execute and load entries, loads still in the scratchpad's DMA reader, VPU ops, and the scale / LUT loaders, do not
+  // count: loads and VPU ops read none of the store-visible state (a VPU op takes everything from its own command),
+  // and a managed CONFIG_SCALE_MEM waits in the execute queue for loads that a later LOOP_WS issues, so waiting for
+  // those here would deadlock. SPAD_REQUANT counts: it shares the requantizer and reads the output codebook enable.
   // (without LoopConv, conv_cmd is the held command itself)
   older_stores_outstanding := loop_conv_unroller_busy || loop_matmul_unroller_busy ||
-    (if (has_loop_conv) conv_cmd.valid else false.B) || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_vec_busy || spad.module.io.store_busy || spad.module.io.vpu_busy ||
-    sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U ||
+    (if (has_loop_conv) conv_cmd.valid else false.B) || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_sr_busy || spad.module.io.store_busy ||
+    sr.map(_.io.busy).getOrElse(false.B) || sr_run || sfout_outstanding =/= 0.U ||
     mx_requantizer.map(_.io.scale_flush_busy).getOrElse(false.B)
 
   io.interrupt := tlb.io.exp.map(_.interrupt).reduce(_ || _)
