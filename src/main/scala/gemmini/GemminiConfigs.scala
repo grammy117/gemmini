@@ -85,6 +85,9 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              // MX only: keep a config that the store path reads (the config_ex output format, and the
                                                                              // scale-output config of a requantized loop) in program order with stores. See Controller.scala.
                                                                              mx_ordered_store_configs: Boolean = true,
+                                                                             // MX only: a store reads the output format and scale-output state of its own program point
+                                                                             // (an epoch id on each command, see MxStoreCtx.scala), not the ExecuteController's live state
+                                                                             mx_store_epochs: Boolean = false,
 
                                                                              ex_read_from_spad: Boolean = true,
                                                                              ex_read_from_acc: Boolean = true,

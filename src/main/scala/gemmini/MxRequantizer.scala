@@ -78,6 +78,7 @@ class MxRequantizerIO[T <: Data: Arithmetic](
   val read_d = Input(Bool())
   val scale_mem_mvout_base_addr_act = Input(UInt(scaleMem_addr_width.W)) // from execute controller
   val quant_lut_update_granularity = Input(UInt(lutConfig.map(_.lutUpdateRegularityWidth).getOrElse(16).W))
+  val out_lut_granularity = Input(UInt(lutConfig.map(_.lutUpdateRegularityWidth).getOrElse(16).W))   // act-out G (store side)
   val act_lut_halved = Input(Bool())   // act-in lookups use LUT half act_lut_half (loop-managed codebooks)
   val act_lut_half = Input(UInt(1.W))
   val wgt_lut_halved = Input(Bool())   // weight lookups use LUT half wgt_lut_half (loop-managed codebooks)
@@ -448,6 +449,7 @@ class MxRequantizer[T <: Data](
       lut.io.spad_projected_data <> io.spad_projected_data
       lut.io.spad_deprojected_data <> io.spad_deprojected_data
       lut.io.quant_lut_update_granularity := io.quant_lut_update_granularity
+      lut.io.out_granularity := io.out_lut_granularity
       lut.io.act_lut_halved := io.act_lut_halved
       lut.io.act_lut_half := io.act_lut_half
       lut.io.wgt_lut_halved := io.wgt_lut_halved

@@ -244,6 +244,43 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val ex_controller = withClock (gated_clock) { Module(new ExecuteController(xLen, tagWidth, outer.config)) }
   // lut = None builds the requantizer without a QuantLut (direct formats only); checked on the final config
   val has_quant_lut = outer.config.lut.isDefined
+
+  // MX: the store-visible state as the store path reads it (MxStoreCtx.scala). With mx_store_epochs it is the
+  // StoreController's copy of the context of the store it is running; otherwise the ExecuteController's live state.
+  val use_store_epochs = outer.config.use_mx_scaling && outer.config.mx_store_epochs
+  val st = Wire(new MxStoreCtx)
+  val st_quad_w = Wire(Bool())    // lane packing of the stored rows: 2 weight columns / 2 act rows per lane
+  val st_quad_a = Wire(Bool())
+  val st_reset = Wire(Bool())     // reset the requantizer's scale-output counters
+  if (use_store_epochs) {
+    st := store_controller.io.ep.st_ctx
+    st_quad_w := store_controller.io.ep.st_quad_w
+    st_quad_a := store_controller.io.ep.st_quad_a
+    st_reset := store_controller.io.ep.reset_pulse
+  } else if (outer.config.use_mx_scaling) {
+    val m = ex_controller.io.mx.get
+    st.out_fmt := m.output_MxFormat
+    st.mxquant := m.enable_MXQuant
+    st.alt := m.out_altfmt_out         // already masked for direct FP6
+    st.out_fp6 := m.out_fp6_out
+    st.lut_en := m.lut_en_out          // already masked for direct FP6
+    st.scale_base := m.scale_mem_mvout_base_addr_act
+    st.resident := m.scale_resident
+    st.act_sel := m.scaleMemCntl.scale_mem_read_act_sel
+    st.bound_i := m.scaleMemCntl.loop_bound_i
+    st.bound_j := m.scaleMemCntl.loop_bound_j
+    st.bound_k := m.scaleMemCntl.loop_bound_k
+    st.gran := m.quant_lut_update_granularity
+    st.reset := false.B
+    st_quad_w := m.mx_multi_elem
+    st_quad_a := m.mx_multi_elem_act
+    st_reset := m.scaleMemCntl.scale_mem_counter_reset_flag
+  } else {
+    st := 0.U.asTypeOf(st)
+    st_quad_w := false.B
+    st_quad_a := false.B
+    st_reset := false.B
+  }
   // act_out nearest finders are limited to the activation's formats
   val lut_config_for_requant: Option[GemminiLUTConfig] =
     (outer.config.spatialArrayInputType, outer.config.spatialArrayWeightType) match {
@@ -286,11 +323,14 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   // LUT-output SPAD_REQUANT running (driven by the sequencer below): it sets the requantizer's LUT mode and G itself
   val sr_lut_active = WireDefault(false.B)
   val sr_lut_g = WireDefault(0.U(5.W))
+  val sr_active = WireDefault(false.B)   // a SPAD_REQUANT owns or shares the requantizer (driven below)
   mx_requantizer.foreach { req =>
     require(outer.config.use_mx_scaling, "use_mx_scaling needs to be true if mx_requantizer is defined")
     req.io.scaleMem_write.ready := false.B
-    req.io.scale_mem_mvout_base_addr_act := ex_controller.io.mx.get.scale_mem_mvout_base_addr_act
+    req.io.scale_mem_mvout_base_addr_act := st.scale_base
+    // the QuantLut serves the computes' act-in / weight lookups (live G) and the requant output's act-out choice (the store's G)
     req.io.quant_lut_update_granularity := Mux(sr_lut_active, sr_lut_g, ex_controller.io.mx.get.quant_lut_update_granularity)
+    req.io.out_lut_granularity := Mux(sr_lut_active, sr_lut_g, st.gran)
     req.io.sr_lut_rows := sr_lut_active   // act-out codebook = the SPAD_REQUANT beat's row >> G
     req.io.act_lut_halved := ex_controller.io.mx.get.act_lut_halved
     req.io.act_lut_half := ex_controller.io.mx.get.act_lut_half
@@ -299,12 +339,13 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     req.io.wgt_lut_kblock := ex_controller.io.mx.get.wgt_lut_kblock
     req.io.lut_slots := ex_controller.io.mx.get.lut_slots
     // thread the residency flag; the transposed act-write port defaults idle
-    req.io.scale_resident := ex_controller.io.mx.get.scale_resident
-    req.io.scale_read_act_sel := ex_controller.io.mx.get.scaleMemCntl.scale_mem_read_act_sel
+    req.io.scale_resident := st.resident
+    req.io.scale_read_act_sel := st.act_sel
     req.io.scaleMem_write_act_resident.ready := false.B
     // E4M3-quad requant output (4-bit LUT) vs E4M3-single (8-bit): both output format0/altfmt0, split by lut_en.
-    req.io.lut_en := ex_controller.io.mx.get.lut_en_out || sr_lut_active
-    req.io.out_fp6 := ex_controller.io.mx.get.out_fp6_out   // direct FP6 out: FP6 codes on the 8-bit egress
+    // a SPAD_REQUANT is not a store: its beats keep the ExecuteController's state, as before
+    req.io.lut_en := Mux(sr_active, ex_controller.io.mx.get.lut_en_out, st.out_lut_en) || sr_lut_active
+    req.io.out_fp6 := Mux(sr_active, ex_controller.io.mx.get.out_fp6_out, st.out_fp6)   // direct FP6 out: FP6 codes on the 8-bit egress
     req.io.linear_scales := false.B
     req.io.linear_gn := 0.U
     req.io.linear_m := 0.U
@@ -836,8 +877,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       mmio_scale_factor_out.get                 <> mx_requantizer.get.io.scaleMem_write
     }
 
-    spad.module.io.enable_MXQuant := ex_controller.io.mx.get.enable_MXQuant
-    store_controller.io.enable_wide_spad_write := !ex_controller.io.mx.get.enable_MXQuant
+    spad.module.io.enable_MXQuant := st.mxquant
+    store_controller.io.enable_wide_spad_write := !st.mxquant
 
     spad.module.io.act_mx_format := ex_controller.io.mx.get.activation_mx_format_out
     spad.module.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem
@@ -1104,6 +1145,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     m.wgt_fp6 := Cat(fm_d_w, fm_d_w && fm_alt_w_n)
     m.shared := false.B
     m.slot := 0.U
+    m.ep := 0.U   // assigned at LoopMatmul's input
   }
 
   // MX: program order between stores and the execute-side configs they read.
@@ -1184,7 +1226,17 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new MvoutSpadRs1(32, local_addr_t), new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t),
     vec_bypass = has_vpu || spad_requant_en, ld_bypass = use_mx_scaling, use_mx_scaling = use_mx_scaling,
-    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling) }
+    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling,
+    store_epochs = use_store_epochs, fp6_direct = outer.config.mx_fp6_direct, has_quant_lut = has_quant_lut) }
+
+  // MX store epochs: the contexts of the live epochs, written by LoopMatmul in program order and read by the
+  // StoreController with the epoch id of the store at its head (a write in the same cycle is forwarded)
+  val ep_tbl = RegInit(VecInit(Seq.fill(MxStoreCtx.entries)(0.U.asTypeOf(new MxStoreCtx))))
+  when (loop_matmul.io.ep_wr.valid) { ep_tbl(loop_matmul.io.ep_wr.bits.id) := loop_matmul.io.ep_wr.bits.ctx }
+  store_controller.io.ep.rd_ctx := Mux(loop_matmul.io.ep_wr.valid && loop_matmul.io.ep_wr.bits.id === store_controller.io.ep.rd_id,
+    loop_matmul.io.ep_wr.bits.ctx, ep_tbl(store_controller.io.ep.rd_id))
+  store_controller.io.ep.wr_hit := loop_matmul.io.ep_wr.valid && loop_matmul.io.ep_wr.bits.id === store_controller.io.ep.st_ep
+  loop_matmul.io.st_ep := store_controller.io.ep.st_ep
 
   if (use_mx_scaling) {
     loop_matmul.io.activation_mx_format := ex_controller.io.mx.get.activation_mx_format_out
@@ -1203,19 +1255,19 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     lut_cfg_evt := ex_controller.io.mx.get.lut_cfg
     half_busy := ex_controller.io.mx.get.half_busy
     loop_matmul.io.lut_granularity := ex_controller.io.mx.get.quant_lut_update_granularity
-    mx_requantizer.get.io.loop_bound_i := ex_controller.io.mx.get.scaleMemCntl.loop_bound_i
-    mx_requantizer.get.io.loop_bound_j := ex_controller.io.mx.get.scaleMemCntl.loop_bound_j
-    mx_requantizer.get.io.loop_bound_k := ex_controller.io.mx.get.scaleMemCntl.loop_bound_k
+    mx_requantizer.get.io.loop_bound_i := st.bound_i
+    mx_requantizer.get.io.loop_bound_j := st.bound_j
+    mx_requantizer.get.io.loop_bound_k := st.bound_k
     // single weight: loop_bound_j counts DIM-col tiles (act-quad pairs and, on the universal layout, single x single)
-    mx_requantizer.get.io.pair := !ex_controller.io.mx.get.mx_multi_elem
+    mx_requantizer.get.io.pair := !st_quad_w
     // single act: rows arrive in pairs (2r, 2r+1 per acc row) over DIM-row tiles
-    mx_requantizer.get.io.rows_single_act := !ex_controller.io.mx.get.mx_multi_elem_act
+    mx_requantizer.get.io.rows_single_act := !st_quad_a
 
     // act-quad x wei-single stores as quad x quad over col-tile pairs
     val st_pair = ex_controller.io.mx.get.mx_multi_elem_act && !ex_controller.io.mx.get.mx_multi_elem
     // single x single with shared_acc: stored as quad tiles over 2x2 tile groups (both pairings)
-    val st_shared = !ex_controller.io.mx.get.mx_multi_elem && !ex_controller.io.mx.get.mx_multi_elem_act
-    store_controller.io.loop_bound_j := Mux(st_pair, ex_controller.io.mx.get.loop_bounds.j >> 1, ex_controller.io.mx.get.loop_bounds.j)
+    val st_shared = !st_quad_w && !st_quad_a
+    store_controller.io.loop_bound_j := Mux(st_quad_a && !st_quad_w, st.bound_j >> 1, st.bound_j)
     store_controller.io.activation_mx_type := ex_controller.io.mx.get.activation_mx_format_out
     store_controller.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem || st_pair
     // single x quad reads the shared (act-quad) acc layout
@@ -1223,11 +1275,11 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     store_controller.io.mx_multi_elem_act := ex_controller.io.mx.get.mx_multi_elem_act || st_ipair
     store_controller.io.acc_row_pair := st_ipair
     store_controller.io.shared_acc := st_shared
-    store_controller.io.output_mx_type := ex_controller.io.mx.get.output_MxFormat
+    store_controller.io.output_mx_type := st.out_fmt
 
     mx_requantizer.get.io.read_a := ex_controller.io.read_a
     mx_requantizer.get.io.read_d := ex_controller.io.read_d
-    mx_requantizer.get.io.scale_mem_counter_reset_flag := ex_controller.io.mx.get.scaleMemCntl.scale_mem_counter_reset_flag
+    mx_requantizer.get.io.scale_mem_counter_reset_flag := st_reset
 
     spad.module.io.scaleMemCntl.foreach { spadCnlt =>
     spadCnlt <> ex_controller.io.mx.get.scaleMemCntl
@@ -1238,9 +1290,10 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     spad.module.io.i := loop_matmul.io.i
     spad.module.io.j := loop_matmul.io.j
     spad.module.io.k := loop_matmul.io.k
-    spad.module.io.output_mx_format := ex_controller.io.mx.get.output_MxFormat
+    spad.module.io.output_mx_format := st.out_fmt
     spad.module.io.mx_fp8_altfmt := ex_controller.io.mx.get.out_altfmt_out   // output sub-format (direct FP6 masked)
-    spad.module.io.mx_lut_en := ex_controller.io.mx.get.lut_en_out
+    spad.module.io.st_out_alt := st.out_alt
+    spad.module.io.mx_lut_en := st.out_lut_en
   } else {
     // Non-MX: drive the MX ports to inert defaults
     loop_matmul.io.activation_mx_format := 0.U
@@ -1268,6 +1321,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     spad.module.io.k := loop_matmul.io.k
     spad.module.io.output_mx_format := 0.U
     spad.module.io.mx_fp8_altfmt := false.B
+    spad.module.io.st_out_alt := false.B
     spad.module.io.mx_lut_en := false.B
   }
   val unrolled_cmd = Queue(loop_cmd)
@@ -1435,7 +1489,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       val rq = mx_requantizer.get.io.mxacc_req
       val acc = spad.module.io.mx_req_io
       // FP4 output packs two beats per output (requantizer pair state), so it never shares
-      val share = u.io.active && !u.io.fp4 && acc.mx_mode === MxFloatFormat.BF16 && !ex_controller.io.mx.get.lut_en_out
+      val share = u.io.active && !u.io.fp4 && acc.mx_mode === MxFloatFormat.BF16 && !ex_controller.io.mx.get.lut_en_out &&
+        !st.out_lut_en
+      sr_active := u.io.active
       val last_sr = RegInit(false.B)   // alternate when both have a beat
       val pick_sr = u.io.rq_in.valid && (!acc.mx_data_in.valid || !last_sr)
       val out_sr = mx_requantizer.get.io.sr_tag_out
@@ -1620,7 +1676,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       .elsewhen (quiet_all =/= lat.U) { quiet_all := quiet_all + 1.U }
     // BF16 beats share with SPAD_REQUANT: only quantized beats must drain
     val q_in = r.io.mxacc_req.mx_data_in.fire && r.io.mxacc_req.mx_mode =/= MxFloatFormat.BF16
-    val acc_bf16 = spad.module.io.mx_req_io.mx_mode === MxFloatFormat.BF16 && !ex_controller.io.mx.get.lut_en_out
+    val acc_bf16 = spad.module.io.mx_req_io.mx_mode === MxFloatFormat.BF16 && !st.out_lut_en
     when (q_in) { quiet := 0.U } .elsewhen (quiet =/= lat.U) { quiet := quiet + 1.U }
     rq_quiet_fp4 := quiet_all === lat.U
     quiet === lat.U && (!r.io.mxacc_req.mx_data_out.valid || acc_bf16)
@@ -1634,6 +1690,10 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   // one command in flight per vector unit; a VPU command goes to the first free VPU
   val vpu_run = RegInit(VecInit(Seq.fill(vpu_n)(false.B)))
   val sr_run = RegInit(false.B)
+  // store epochs: no store data anywhere past the StoreController (scratchpad write side, requantizer pipeline, scale
+  // flush and its bus writes) and no SPAD_REQUANT using the requantizer
+  store_controller.io.ep.pipe_idle := !spad.module.io.store_drain_busy.getOrElse(false.B) && rq_quiet_fp4 &&
+    sr_flush_free && !sr_run
   val vpu_free = VecInit(Seq.tabulate(vpu_n)(i => vpu_cmd_ready(i) && !vpu_run(i)))
   val vpu_pick = PriorityEncoderOH(vpu_free)
   reservation_station.io.vec_unit_ready := VecInit(vpu_free.asUInt.orR, sr_ready && !sr_run, sr_ready_fp4 && !sr_run)

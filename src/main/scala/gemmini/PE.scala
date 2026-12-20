@@ -23,6 +23,7 @@ class MxCmdMode extends Bundle {
   val slot = UInt(4.W)  // mixed-K loop: the K-block's weight codebook set (up to 16 LUT K-blocks)
   val act_fp6 = UInt(2.W)  // {direct, alt}: direct (no-LUT) FP6, issued as E4M3-single; alt 1 = E2M3
   val wgt_fp6 = UInt(2.W)
+  val ep = UInt(MxStoreCtx.idBits.W)   // store epoch (mx_store_epochs): which MxStoreCtx a store of this command reads
 }
 object MxCmdMode {
   def code(fmt: UInt, alt: Bool, lut: Bool): UInt = Cat(lut, fmt(1, 0), alt)

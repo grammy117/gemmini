@@ -428,6 +428,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       val act_mx_format = Input(UInt(2.W))
       val output_mx_format = Input(UInt(2.W))
       val mx_fp8_altfmt = Input(Bool())
+      val st_out_alt = Input(Bool())  // the output alt sub-format as the store path reads it (store epochs: the store's own)
       val mx_lut_en = Input(Bool())   // format0/altfmt0 output: 4-bit LUT (E4M3-quad) vs 8-bit (E4M3-single)
       val mx_multi_elem = Input(Bool())   // WEIGHT (output-column) throughput: 2 cols/lane iff quad weight
       val mx_multi_elem_act = Input(Bool())   // ACTIVATION (output-row) throughput: 2 rows/lane iff quad act
@@ -441,7 +442,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       // SPAD_REQUANT code rows: lowest write priority, backpressured
       val sr_write = Option.when(spad_requant_en)(Flipped(Decoupled(new SpadRowWrite(log2Ceil(sp_banks * sp_bank_entries), spad_w))))
       // has_loop_retire_counter: store data still on its way out (queues, unacked writes, unwritten rows); loads not counted
-      val store_drain_busy = Option.when(has_loop_retire_counter)(Output(Bool()))
+      val store_drain_busy = Option.when(has_loop_retire_counter || (use_mx_scaling && mx_store_epochs))(Output(Bool()))
     })
 
     val write_dispatch_q = if (use_mx_scaling) {
@@ -450,7 +451,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
         config.mxGeom.dim min 16, config.mxGeom.R, config.mxGeom.chunkEntries, config.mxGeom.partialChunks))
       write_req_expander.io.in <> io.dma.write.req
       write_req_expander.io.byte_codes := (if (config.use_mx_scaling)
-        io.dma.write.req.bits.output_mx_type === 0.U && !io.mx_lut_en && !io.mx_fp8_altfmt else false.B)
+        io.dma.write.req.bits.output_mx_type === 0.U && !io.mx_lut_en && !io.st_out_alt else false.B)
       Queue(write_req_expander.io.out)
     } else {
       val single_write = Wire(Decoupled(new ScratchpadMemWriteRequest(local_addr_t, accType.getWidth, acc_scale_t_bits)))
@@ -887,7 +888,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       val requant_dst_row  = requant_dst.sp_row()
 
       val requant_subbyte = io.output_mx_format === 1.U || io.output_mx_format === 2.U ||
-                            (io.output_mx_format === 0.U && (io.mx_fp8_altfmt || io.mx_lut_en))
+                            (io.output_mx_format === 0.U && (io.st_out_alt || io.mx_lut_en))
       val requant_bf16 = io.output_mx_format === 3.U   // non-requant BF16 out: full-width, 4 beats
       val requant_valid_fire = requant_to_spad && acc_scale_unit.io.out.valid &&
         acc_scale_unit.io.out.bits.fromDMA && !acc_scale_unit.io.out.bits.is_garbage
@@ -1032,7 +1033,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
           val len_last  = ((write_issue_q.io.deq.bits.len << 2) >> log2Ceil(block_cols)).asUInt - 1.U
           val single_w  = !write_issue_q.io.deq.bits.mx_multi_elem && !write_issue_q.io.deq.bits.mx_multi_elem_act
           // act-quad x wei-single half-full last pair (and paired-row 8-bit codes): row shorter than the quad row
-          val byte_codes_w = io.output_mx_format === 0.U && !io.mx_fp8_altfmt && !io.mx_lut_en
+          val byte_codes_w = io.output_mx_format === 0.U && !io.st_out_alt && !io.mx_lut_en
           val half_pair = (requant_bf16 || byte_codes_w) && write_issue_q.io.deq.bits.mx_multi_elem &&
                           write_issue_q.io.deq.bits.mx_multi_elem_act && write_issue_q.io.deq.bits.len < config.mxGeom.R.U
           // a half-full pair's len counts BF16-width units (2 cols / 4 B): 8-bit codes need half the beats
@@ -1041,7 +1042,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
           val last_beat = if (config.mxGeom.partialChunks) Mux(single_w, len_last, Mux(half_pair, pair_last, full_last))
                           else full_last
           // reuse_tiled (8-bit E4M3): beat b lands b K-tile heights below instead of flat.
-          val tiled_beat = write_issue_q.io.deq.bits.reuse_tiled && (io.output_mx_format === 0.U) && !io.mx_fp8_altfmt && !io.mx_lut_en
+          val tiled_beat = write_issue_q.io.deq.bits.reuse_tiled && (io.output_mx_format === 0.U) && !io.st_out_alt && !io.mx_lut_en
           bio.write.addr := requant_dst_row + Mux(tiled_beat, (requant_half << log2Ceil(config.mxGeom.kTileRows)).asUInt, requant_half)
           bio.write.data := Mux(requant_bf16, wideVec(requant_half), narrowVec(requant_half))
           bio.write.mask := VecInit(Seq.fill((spad_w / (aligned_to * 8)) max 1)(true.B))
@@ -1095,7 +1096,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       write_issue_q.io.enq.ready
 
     acc_scale_unit.io.output_mx_format :=  io.output_mx_format
-    acc_scale_unit.io.mx_fp8_altfmt := io.mx_fp8_altfmt
+    acc_scale_unit.io.mx_fp8_altfmt := io.st_out_alt
     acc_norm_unit_out.ready := acc_scale_unit.io.in.ready && acc_waiting_to_be_scaled
     acc_scale_unit.io.in.valid := acc_norm_unit_out.valid && acc_waiting_to_be_scaled
     acc_scale_unit.io.in.bits  := acc_norm_unit_out.bits

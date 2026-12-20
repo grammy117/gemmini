@@ -36,6 +36,19 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
     val output_mx_type = Input(UInt(2.W))
     val acc_row_pair = Input(Bool())   // single x quad on the shared layout: an acc row holds 2 C rows -> 2x DRAM stride
     val shared_acc = Input(Bool())   // single x single on the shared layout: acc-source stores read quad tiles
+
+    // store epochs (see MxStoreCtx.scala): this controller's copy of the context of the store it is running
+    val ep = new Bundle {
+      val rd_id = Output(UInt(MxStoreCtx.idBits.W))     // context table read: the head store's epoch
+      val rd_ctx = Input(new MxStoreCtx)
+      val wr_hit = Input(Bool())                        // the table entry of st_ep is being rewritten
+      val pipe_idle = Input(Bool())                     // no store data anywhere past this controller
+      val st_ep = Output(UInt(MxStoreCtx.idBits.W))
+      val st_ctx = Output(new MxStoreCtx)
+      val st_quad_w = Output(Bool())                    // the running store's own lane packing (its mode tag)
+      val st_quad_a = Output(Bool())
+      val reset_pulse = Output(Bool())                  // entering an epoch that starts with a scale-counter reset
+    }
   })
 
   // val waiting_for_command :: waiting_for_dma_req_ready :: sending_rows :: Nil = Enum(3)
@@ -196,6 +209,21 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
 
   cmd.ready := false.B
 
+  // Store epochs: a store whose epoch, or whose own lane packing, differs from the last one's waits until the store
+  // path behind this controller is empty; then this controller loads that store's context. Everything on the store
+  // side reads st_ctx, so it only ever changes between stores, with no store data in flight.
+  val st_ep = RegInit(0.U(MxStoreCtx.idBits.W))
+  val st_ctx = RegInit(0.U.asTypeOf(new MxStoreCtx))
+  val st_key = RegInit(0.U(3.W))            // {quad weight, quad act, shared} of the last store
+  val st_loaded = RegInit(false.B)          // st_ctx is the table's entry st_ep
+  val ep_boundary = WireDefault(false.B)
+  io.ep.rd_id := cmd.bits.mxMode.ep
+  io.ep.st_ep := st_ep
+  io.ep.st_ctx := st_ctx
+  io.ep.st_quad_w := st_key(2)
+  io.ep.st_quad_a := st_key(1)
+  io.ep.reset_pulse := false.B
+
   val mvout_1d_rows = pool_orows * pool_ocols //for 1D mvout
   // Command tracker instantiation
   val nCmds = (max_in_flight_mem_reqs / block_rows) + 1
@@ -212,7 +240,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val cmd_tracker = Module(new DMACommandTracker(nCmds, cmd_tracker_max_rows, deps_t))
 
   // DMA IO wiring
-  io.dma.req.valid := (control_state === waiting_for_command && cmd.valid && DoStore && cmd_tracker.io.alloc.ready) ||
+  io.dma.req.valid := (control_state === waiting_for_command && cmd.valid && DoStore && cmd_tracker.io.alloc.ready && !ep_boundary) ||
     control_state === waiting_for_dma_req_ready ||
     (control_state === sending_rows && (block_counter =/= 0.U || row_counter =/= 0.U)) ||
     (control_state === pooling && (wcol_counter =/= 0.U || wrow_counter =/= 0.U || pocol_counter =/= 0.U || porow_counter =/= 0.U))
@@ -250,7 +278,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   io.dma.req.bits.half_pitch := Mux(dst_is_spad, dst_row_step >> 1, row_stride >> 1)
 
   // Command tracker IO
-  cmd_tracker.io.alloc.valid := control_state === waiting_for_command && cmd.valid && DoStore
+  cmd_tracker.io.alloc.valid := control_state === waiting_for_command && cmd.valid && DoStore && !ep_boundary
   cmd_tracker.io.alloc.bits.bytes_to_read := Mux(!pooling_is_enabled, Mux(mvout_1d_enabled, mvout_1d_rows, rows*blocks), pool_total_rows) // TODO do we have to add upad and lpad to this?
   cmd_tracker.io.alloc.bits.tag.rob_id := cmd.bits.rob_id.bits
 
@@ -288,6 +316,20 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
 
     assert(!(io.dma.req.bits.laddr.read_full_acc_row && blocks > 1.U), "Block-mvouts are not permitted when moving out full accumulator data")
     assert(!((pooling_is_enabled || mvout_1d_enabled) && blocks > 1.U), "Block-mvouts are not permitted when pooling")
+  }
+
+  if (config.use_mx_scaling && config.mx_store_epochs) {
+    val key = Cat(qw, qa, cmd.bits.mxMode.shared)
+    val new_ep = cmd.bits.mxMode.ep =/= st_ep || !st_loaded
+    ep_boundary := cmd.valid && DoStore && (new_ep || key =/= st_key)
+    when (io.ep.wr_hit) { st_loaded := false.B }
+    when (control_state === waiting_for_command && ep_boundary && io.ep.pipe_idle && !cmd_tracker.io.busy) {
+      st_ep := cmd.bits.mxMode.ep
+      st_ctx := io.ep.rd_ctx
+      st_key := key
+      st_loaded := true.B
+      io.ep.reset_pulse := new_ep && io.ep.rd_ctx.reset
+    }
   }
 
   // Control logic

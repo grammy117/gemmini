@@ -1231,6 +1231,9 @@ class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val 
   val inc_acc_addr = Bool()
   val spad_only = Bool()
   val reuse_tiled = Bool()  // LOOP_WS rs2 bit 10: gated tiled requant->spad store (FP8)
+  // store epochs: the output format in force at this loop's LOOP_WS, in program order (its store unit uses these)
+  val out_fmt = UInt(2.W)
+  val out_byte_codes = Bool()
 
   val a_transpose = Bool()
   val b_transpose = Bool()
@@ -1343,7 +1346,8 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
                  mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
                  compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
                  vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-                 overlap_switch: Boolean = false)
+                 overlap_switch: Boolean = false,
+                 store_epochs: Boolean = false, fp6_direct: Boolean = false, has_quant_lut: Boolean = false)
                 (implicit p: Parameters) extends Module {
   val iterator_bitwidth = 16
   val tilesPerMxBlock = MxGeom(block_size).T
@@ -1374,6 +1378,13 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val vec_space = Input(Bool())   // RS vector queue can take one more VPU_EXEC
     val ld_space = Input(Bool())    // RS load queue can take one more mvin / config_ld
     val lut_granularity = Input(UInt(16.W))   // live LUT update granularity G (codebooks per 2^G rows)
+    // store epochs (see MxStoreCtx.scala): a new or rewritten context for the Controller's table, and the epoch the
+    // StoreController is in (the oldest live table entry)
+    val ep_wr = Output(Valid(new Bundle {
+      val id = UInt(MxStoreCtx.idBits.W)
+      val ctx = new MxStoreCtx
+    }))
+    val st_ep = Input(UInt(MxStoreCtx.idBits.W))
   })
 
   // Create states
@@ -1409,7 +1420,12 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     else new LoopMatmulStCSpad(block_size, iterator_bitwidth, max_addr, max_acc_addr, input_w, acc_w, 1, concurrent_loops, mvout_spad_rs1_t, mvout_rs2_t))
 
   // Create command queue
-  val cmd = Queue(io.in)
+  val cmd_q = Queue(io.in)
+  val ep_stall = WireDefault(false.B)   // store epochs: the head command needs a context-table entry and none is free
+  val cmd = Wire(Decoupled(chiselTypeOf(cmd_q.bits)))
+  cmd.valid := cmd_q.valid && !ep_stall
+  cmd.bits := cmd_q.bits
+  cmd_q.ready := cmd.ready && !ep_stall
   io.counter_i := ex.io.i
   io.counter_j := ex.io.j
   io.counter_k := ex.io.k
@@ -1422,7 +1438,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val pend_bits = Reg(chiselTypeOf(cmd.bits))
   val pend_old = RegInit(VecInit(Seq.fill(concurrent_loops)(false.B)))
   for (i <- 0 until concurrent_loops) when (!loops(i).configured) { pend_old(i) := false.B }
-  io.busy := cmd.valid || loop_configured || pend_cfg
+  io.busy := cmd_q.valid || loop_configured || pend_cfg
 
   io.completed := 0.U.asTypeOf(io.completed.cloneType)
 
@@ -1486,6 +1502,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   io.out.bits.from_conv_fsm := Mux(loop_configured, false.B, cmd.bits.from_conv_fsm)
   val gen_mx = Wire(new MxCmdMode)
   io.out.bits.mx.foreach(_ := Mux(loop_configured, gen_mx, cmd.bits.mxMode))
+  val ep_cur = RegInit(0.U(MxStoreCtx.idBits.W))             // store epochs: id of the newest context
+  val ep_new = WireDefault(ep_cur)                            // the id after the head command
+  val ep_nxt = Wire(new MxStoreCtx)                           // the newest context after the head command
+  if (use_mx_scaling && store_epochs) { when (!loop_configured) { io.out.bits.mx.foreach(_.ep := ep_cur) } }
   io.out.valid := Mux(loop_configured, unrolled_cmd.valid, cmd.valid && !is_loop_config_cmd && !is_loop_run_cmd)
 
   cmd.ready := Mux(is_loop_cmd, !loop_being_configured.configured, !loop_configured && io.out.ready)
@@ -1659,6 +1679,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
         loop_being_configured.mx.slot := 0.U
         loop_being_configured.mx.act_fp6 := cmd.bits.mxMode.act_fp6
         loop_being_configured.mx.wgt_fp6 := cmd.bits.mxMode.wgt_fp6
+        loop_being_configured.mx.ep := ep_new
+        loop_being_configured.out_fmt := ep_nxt.out_fmt
+        loop_being_configured.out_byte_codes := ep_nxt.byte_codes
         loop_being_configured.lda_started := cmd.bits.cmd.rs2(3)
         loop_being_configured.ldb_started := cmd.bits.cmd.rs2(4)
         loop_being_configured.ldd_started := cmd.bits.cmd.rs2(5)
@@ -1688,6 +1711,63 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
         loops_configured := loops_configured + 1.U
       }
     }
+  }
+
+  // ---- MX store epochs: the newest store context, in program order at this command input (MxStoreCtx.scala) ----
+  // A command that changes what a store reads takes the next epoch id, or rewrites the current entry while no
+  // command that stores carries it yet. It waits here while the next table entry still belongs to the store side.
+  val ep_ctx = RegInit(0.U.asTypeOf(new MxStoreCtx))
+  val ep_used = RegInit(false.B)   // a command that stores carries ep_cur
+  ep_nxt := ep_ctx
+  io.ep_wr.valid := false.B
+  io.ep_wr.bits.id := ep_new
+  io.ep_wr.bits.ctx := ep_nxt
+  if (use_mx_scaling && store_epochs) {
+    val h = cmd_q.bits.cmd
+    val f = h.inst.funct
+    val lbc = loop_being_configured
+    val is_cfg_ex = f === CONFIG_CMD && h.rs1(1, 0) === CONFIG_EX && !h.rs1.asTypeOf(new ConfigExRs1(16)).set_only_strides.asBool
+    val is_scale_cfg = f === CONFIG_SCALE_MEM
+    val is_lut_on = has_quant_lut.B && f === MX_LOAD_LUT
+    val is_lut_off = f === MX_LUT_DISABLE
+    val is_loop = f === LOOP_WS
+    // a loop with loop-managed scales opens its ex stream with its own CONFIG_SCALE_MEM (LoopMatmulExecute cfg_cmd):
+    // no host scale address, not resident, bounds = the loop's. Not issued when the loop skips ex or is a resadd.
+    val loop_scales = is_loop && lbc.a_scale_addr =/= 0.U && !h.rs2(6) && !h.rs2(2)
+    // a loop with loop-managed codebooks issues gated MX_LOAD_LUTs, and any MX_LOAD_LUT enables the codebooks
+    val loop_luts = has_quant_lut.B && is_loop && (lbc.a_lut_addr =/= 0.U || lbc.b_lut_addr =/= 0.U)
+    when (is_cfg_ex) { MxStoreCtx.configEx(ep_nxt, h.rs1, fp6_direct) }
+    when (is_scale_cfg) { MxStoreCtx.configScaleMem(ep_nxt, h.rs1, h.rs2) }
+    when (is_lut_on || loop_luts) { ep_nxt.lut_en := true.B }
+    when (is_lut_off) { ep_nxt.lut_en := false.B }
+    when (loop_scales) {
+      ep_nxt.scale_base := 0.U
+      ep_nxt.resident := false.B
+      ep_nxt.bound_i := lbc.max_i(8, 0)
+      ep_nxt.bound_j := lbc.max_j(8, 0)
+      ep_nxt.bound_k := lbc.max_k(8, 0)
+    }
+    // only resident scale writes use the act half; a loop's own config sets it to its slot, which alternates
+    when (!ep_nxt.resident) { ep_nxt.act_sel := false.B }
+    // the counter reset is an event: it stays with its epoch until a store carries that epoch, and is not inherited
+    val sets_reset = is_scale_cfg && h.rs1(62)
+    ep_nxt.reset := sets_reset || (ep_ctx.reset && !ep_used)
+    def state(c: MxStoreCtx): UInt = { val w = WireDefault(c); w.reset := false.B; w.asUInt }
+    val updater = is_cfg_ex || is_scale_cfg || is_lut_on || is_lut_off || loop_scales || loop_luts
+    val changes = updater && (state(ep_nxt) =/= state(ep_ctx) || sets_reset)
+    ep_new := Mux(changes && ep_used, ep_cur + 1.U, ep_cur)
+    ep_stall := cmd_q.valid && changes && ep_used && (ep_cur + 1.U === io.st_ep)
+    when (cmd_q.fire && changes) {
+      ep_ctx := ep_nxt
+      ep_cur := ep_new
+      ep_used := false.B
+      io.ep_wr.valid := true.B
+    }
+    // commands that store: a LOOP_WS (unless it skips its stores) and the flat mvouts
+    val stores = (is_loop && !h.rs2(7)) || f === STORE_CMD || f === STORE_SPAD_CMD
+    when (cmd_q.fire && stores) { ep_used := true.B }
+    assert(!(io.ep_wr.valid && ep_new =/= ep_cur && ep_new === io.st_ep),
+      "store epochs: a new context would overwrite the entry the store side is in")
   }
 
   // Wire up request signals
@@ -1721,7 +1801,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val vc = gemmini.vpu.VpuCmd.decode(r1, r2, log2Up(max_addr))
     val (vc_dst_rows, vc_src2_rows, vc_dst2_rows) = gemmini.vpu.VpuCmd.footprints(vc)
     def span(base: UInt, n: UInt): (UInt, UInt) = (base, base +& n)
-    val is_sr = f === SPAD_REQUANT && io.output_mx_format === 3.U
+    // store epochs: the loops' own formats (the stores still pending), not the ExecuteController's live one
+    val out_bf16 = if (store_epochs) loops.map(l => !l.configured || l.out_fmt === 3.U).reduce(_ && _)
+                   else io.output_mx_format === 3.U
+    val is_sr = f === SPAD_REQUANT && out_bf16
     // exact footprints, as the RS computes them: BF16 source M*N/8 rows, E4M3 destination M*N/16 (M padded to 16 if tiled)
     val sc = SpadRequantCmd.decode(r1, r2, log2Up(max_addr))
     val sr_src_rows = SpadRequantRows.src(sc, block_size)   // spad rows are block_size (DIM) bytes
@@ -1749,7 +1832,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
       l.ldd_completed && acc_alternates(l))).reduce(_ && _)
     val is_scale_cmd = f === CONFIG_SCALE_MEM || (f === MX_LOAD_SCALES && r2(54))
     // a CONFIG_SCALE_MEM also needs a free RS ex slot, or it would itself wait at the head of the unrolled queue
-    val cfg_pass = cmd.valid && loop_configured && is_scale_cmd && only_stores_left && io.output_mx_format === 3.U &&
+    val cfg_pass = cmd.valid && loop_configured && is_scale_cmd && only_stores_left && out_bf16 &&
       (f =/= CONFIG_SCALE_MEM || ex_utilization < max_exs.U) && !pend_cfg
     // A raw mvin (or its config_ld) may pass loops that issued all loads when its rows miss every loop's A/B/C rows
     val is_cfg_ld = f === CONFIG_CMD && r1(1, 0) === CONFIG_LOAD
@@ -2064,7 +2147,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   stC.io.req.bits.addr_start := st_c_addr_start
   stC.io.req.bits.loop_id := loop_requesting_st_id
   stC.io.req.bits.is_resadd := is_resadd
-  stC.io.req.bits.output_mx_format := io.output_mx_format
+  val st_out_fmt = if (use_mx_scaling && store_epochs) loop_requesting_st.out_fmt else io.output_mx_format
+  val st_out_byte_codes = if (use_mx_scaling && store_epochs) loop_requesting_st.out_byte_codes else io.out_byte_codes
+  stC.io.req.bits.output_mx_format := st_out_fmt
   stC.io.req.bits.activation_mx_format := io.activation_mx_format
   // non-MX: plain tiles (not the FP8 4-tile j-groups)
   stC.io.req.bits.mx_multi_elem := (!use_mx_scaling).B || loop_requesting_st.narrow_type || st_pair_r
@@ -2083,14 +2168,14 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   stC_spad.io.req.bits.act := loop_requesting_st.act
   stC_spad.io.req.bits.loop_id := loop_requesting_st_id
   stC_spad.io.req.bits.is_resadd := is_resadd
-  stC_spad.io.req.bits.output_mx_format := io.output_mx_format
+  stC_spad.io.req.bits.output_mx_format := st_out_fmt
   stC_spad.io.req.bits.activation_mx_format := io.activation_mx_format
   stC_spad.io.req.bits.mx_multi_elem := (!use_mx_scaling).B || loop_requesting_st.narrow_type || st_pair_r
   stC_spad.io.req.bits.pair := st_pair_r
   stC_spad.io.req.bits.ipair := st_ipair_r
   stC_spad.io.req.bits.mx_multi_elem_act := loop_requesting_st.narrow_act || st_ipair_r
   stC_spad.io.req.bits.reuse_tiled := loop_requesting_st.reuse_tiled
-  stC_spad.io.req.bits.byte_codes := io.out_byte_codes
+  stC_spad.io.req.bits.byte_codes := st_out_byte_codes
 
   // WAR overlap: C vs A (max_i*max_k tiles) and B (max_k*max_j tiles); C span = FP8 width (BF16/full 2x)
   val st_a_lo = Mux(loop_requesting_st.spad_only || loop_requesting_st.a_ex_spad_id === 0.U,
@@ -2101,7 +2186,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val st_b_lo = st_b_hi -& (loop_requesting_st.max_k * (loop_requesting_st.max_j << loop_requesting_st.kmix) * block_size.U)
   val st_c_lo = loop_requesting_st.c_spad_addr
   // quad tiles are 2*DIM rows (act) / cols (weight): x2 each
-  val st_c_span = (Mux(io.output_mx_format === 3.U || loop_requesting_st.full_c,
+  val st_c_span = (Mux(st_out_fmt === 3.U || loop_requesting_st.full_c,
     2.U * loop_requesting_st.max_i * loop_requesting_st.max_j * block_size.U,
     loop_requesting_st.max_i * loop_requesting_st.max_j * block_size.U) << (loop_requesting_st.narrow_type.asUInt +& loop_requesting_st.narrow_act.asUInt)).asUInt
   val st_c_hi = st_c_lo +& st_c_span
@@ -2188,12 +2273,13 @@ object LoopMatmul {
             mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
             compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
             vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-            overlap_switch: Boolean = false)
+            overlap_switch: Boolean = false,
+            store_epochs: Boolean = false, fp6_direct: Boolean = false, has_quant_lut: Boolean = false)
            (implicit p: Parameters): (DecoupledIO[GemminiCmd], Bool, Vec[Bool], LoopMatmul) = {
     val mod = Module(new LoopMatmul(block_size, coreMaxAddrBits, rob_size, max_lds, max_exs, max_sts,
       max_addr, max_acc_addr, input_w, acc_w, dma_max_bytes,
       mvin_rs2_t, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t, mvout_spad_rs1_t, mvout_rs2_t, vec_bypass, ld_bypass,
-      use_mx_scaling, lut_quad, overlap_switch))
+      use_mx_scaling, lut_quad, overlap_switch, store_epochs, fp6_direct, has_quant_lut))
     mod.io.in <> in
     mod.io.ld_completed := ld_completed
     mod.io.st_completed := st_completed

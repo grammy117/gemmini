@@ -35,6 +35,9 @@ class QuantLutIO(
   val read_a = Input(Bool())
   val read_d = Input(Bool())
   val quant_lut_update_granularity = Input(UInt(lutConfig.lutUpdateRegularityWidth.W))
+  // G for the act-out (requant output) codebook choice: the store side's value, which with mx_store_epochs is the
+  // storing loop's own; the input above serves the act-in and weight lookups of the computes
+  val out_granularity = Input(UInt(lutConfig.lutUpdateRegularityWidth.W))
   val act_lut_halved = Input(Bool())   // act-in lookups use LUT half act_lut_half: {half, local}
   val act_lut_half = Input(UInt(1.W))
   val act_out_row = Input(Valid(UInt(16.W)))   // LUT SPAD_REQUANT: act-out codebook = row >> G (counter_act_out left alone)
@@ -77,6 +80,7 @@ class QuantLut(
   val nW      = lutConfig(0)._1
   require(lutConfig.fixedG.forall(g => g >= 0 && g <= log2Lanes), "fixedG must be in [0, log2(depLanes)]")
   val lutG    = lutConfig.fixedG.map(_.U).getOrElse(io.quant_lut_update_granularity)
+  val lutG_out = lutConfig.fixedG.map(_.U).getOrElse(io.out_granularity)
   val wRowLen = math.min(lutConfig.fixedG.map(depLanes >> _).getOrElse(depLanes), nW)
   val nWRows  = nW / wRowLen
   val lutCache_weight  = RegInit(VecInit(Seq.fill(nW)(VecInit(Seq.fill(16)(0.U(rdataWidth.W))))))
@@ -162,7 +166,7 @@ class QuantLut(
   }
 
   when(io.quant_fp6.valid) {
-    val act_out_idx = Mux(io.act_out_row.valid, io.act_out_row.bits, counter_act_out) >> lutG
+    val act_out_idx = Mux(io.act_out_row.valid, io.act_out_row.bits, counter_act_out) >> lutG_out
     assert(act_out_idx < act_out_tables.U, "QuantLut: act-out codebook index exceeds the cache")
     proj_table := lutCache_act_out(act_out_idx)
     for (i <- 0 until outputnumLanes) {
